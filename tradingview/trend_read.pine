@@ -1,0 +1,284 @@
+//@version=6
+// Trend Read
+// By David Martin (https://davidmartin.blog). MIT license, see LICENSE. Education only: it
+// describes what price is doing and never tells anyone what to do. Not financial advice.
+//
+// One overlay that reads trend, momentum and structure together, so you are not stacking five
+// indicators to answer "what is this chart doing right now?"
+//
+// WHAT IT DRAWS:
+//   Ribbon      Fast and slow EMA with the space between them filled. Green when the trend is up,
+//               red when it is down, gray when the two disagree (mixed).
+//   Long EMA    A 200-period EMA, green while price closes above it, red while below.
+//   Turn dots   A green dot under the bar where the trend turns up, a red dot over the bar where it
+//               turns down. Shown only on closed bars, so they do not appear and then vanish.
+//   Caution     A yellow dot when one of three things starts: price is stretched far from the slow
+//               EMA, the ribbon is narrowing (the trend is fading), or the market is ranging (low
+//               ADX). Hover the dot to see which.
+//   Sweeps      A red triangle when price pokes above the last swing high and closes back under it,
+//               a green triangle when price dips under the last swing low and closes back over it.
+//   Zones       Shaded boxes at recent swing highs (red) and swing lows (green). A zone turns gray
+//               and stops when price closes through it.
+//   Candles     Optional: color candles green or red when momentum is strong (RSI), gray otherwise.
+//   Table       The trend on up to four other timeframes, how many agree, and any caution.
+//
+// HOW IT IS COMPUTED:
+//   Trend is up when fast EMA > slow EMA, close > slow EMA and the fast EMA is rising. Down is the
+//   mirror image. Anything else is mixed. The trend "turns" when it becomes up after last being
+//   down (or the reverse); mixed bars in between do not reset it.
+//   Stretched: |close - slow EMA| > N x ATR. Fading: the gap between the EMAs is smaller than on
+//   each of the last N bars while the trend holds. Ranging: ADX below a threshold.
+//   Swings are confirmed pivots, so a swing is known only after the bars on its right have closed.
+//   Other timeframes use the last CLOSED bar of that timeframe, so the table does not repaint.
+//
+// LIMITS: every line here is built from past prices and lags. Pivots confirm late by design.
+// The live bar's colors can change until that bar closes.
+indicator("Trend Read", shorttitle = "Trend Read", overlay = true, max_boxes_count = 500, max_labels_count = 500)
+
+// ---------- inputs ----------
+const string G_TREND = "Trend"
+fastLen   = input.int(8, "Fast EMA", minval = 2, group = G_TREND)
+slowLen   = input.int(21, "Slow EMA", minval = 3, group = G_TREND)
+longLen   = input.int(200, "Long EMA", minval = 20, group = G_TREND)
+showRib   = input.bool(true, "Show the ribbon", group = G_TREND)
+showLong  = input.bool(true, "Show the long EMA", group = G_TREND)
+showTurns = input.bool(true, "Show trend turn dots", group = G_TREND)
+
+const string G_WARN = "Caution"
+showWarn   = input.bool(true, "Show caution dots", group = G_WARN)
+stretchAtr = input.float(2.0, "Stretched: ATRs from the slow EMA", minval = 0.5, step = 0.25, group = G_WARN)
+fadeBars   = input.int(3, "Fading: bars the ribbon narrows", minval = 2, group = G_WARN)
+adxLen     = input.int(14, "ADX length", minval = 2, group = G_WARN)
+rangeAdx   = input.float(20, "Ranging: ADX below", minval = 5, group = G_WARN)
+atrLen     = input.int(14, "ATR length", minval = 2, group = G_WARN)
+
+const string G_CANDLE = "Candles"
+colorBars = input.bool(false, "Color candles by momentum", group = G_CANDLE)
+rsiLen    = input.int(14, "RSI length", minval = 2, group = G_CANDLE)
+rsiHi     = input.float(60, "Strong up: RSI above", group = G_CANDLE)
+rsiLo     = input.float(40, "Strong down: RSI below", group = G_CANDLE)
+
+const string G_STRUCT = "Structure"
+showSweeps = input.bool(true, "Show sweeps", group = G_STRUCT)
+sweepLen   = input.int(5, "Sweeps: swing size (bars each side)", minval = 2, group = G_STRUCT)
+showZones  = input.bool(true, "Show zones", group = G_STRUCT)
+zoneLen    = input.int(10, "Zones: swing size (bars each side)", minval = 3, group = G_STRUCT)
+zoneKeep   = input.int(3, "Zones to keep on each side", minval = 1, maxval = 10, group = G_STRUCT)
+zoneDepth  = input.float(0.3, "Zone depth in ATRs", minval = 0.05, step = 0.05, group = G_STRUCT)
+
+const string G_TABLE = "Timeframes table"
+showTable = input.bool(true, "Show the table", group = G_TABLE)
+tf1       = input.timeframe("15", "Timeframe 1", group = G_TABLE)
+tf2       = input.timeframe("60", "Timeframe 2", group = G_TABLE)
+tf3       = input.timeframe("240", "Timeframe 3", group = G_TABLE)
+tf4       = input.timeframe("D", "Timeframe 4", group = G_TABLE)
+tablePos  = input.string("Top right", "Position", options = ["Top right", "Bottom right", "Top left", "Bottom left"], group = G_TABLE)
+
+// ---------- colors ----------
+color UP   = #22c55e
+color DOWN = #ef4444
+color MIX  = #94a3b8
+color WARN = #facc15
+
+// ---------- trend ----------
+f_state(float f, float s) =>
+    f > s and close > s and f > f[1] ? 1 : f < s and close < s and f < f[1] ? -1 : 0
+
+emaF = ta.ema(close, fastLen)
+emaS = ta.ema(close, slowLen)
+emaL = ta.ema(close, longLen)
+atr  = ta.atr(atrLen)
+
+state = f_state(emaF, emaS)
+var int regime = 0
+regime := state != 0 ? state : regime
+
+turnUp   = barstate.isconfirmed and regime == 1 and regime[1] == -1
+turnDown = barstate.isconfirmed and regime == -1 and regime[1] == 1
+
+ribCol = state == 1 ? UP : state == -1 ? DOWN : MIX
+pF = plot(showRib ? emaF : na, "Fast EMA", color = ribCol, linewidth = 1)
+pS = plot(showRib ? emaS : na, "Slow EMA", color = color.new(ribCol, 35), linewidth = 1)
+fill(pF, pS, color = color.new(ribCol, 82), title = "Ribbon fill")
+plot(showLong ? emaL : na, "Long EMA", color = close >= emaL ? UP : DOWN, linewidth = 2)
+
+plotshape(showTurns and turnUp, "Trend turned up", shape.circle, location.belowbar, UP, size = size.tiny)
+plotshape(showTurns and turnDown, "Trend turned down", shape.circle, location.abovebar, DOWN, size = size.tiny)
+
+// ---------- caution ----------
+gap = emaF - emaS
+gapFalling = ta.falling(gap, fadeBars)
+gapRising  = ta.rising(gap, fadeBars)
+[diPlus, diMinus, adx] = ta.dmi(adxLen, adxLen)
+
+stretched = math.abs(close - emaS) > stretchAtr * atr
+fading    = (regime == 1 and gap > 0 and gapFalling) or (regime == -1 and gap < 0 and gapRising)
+ranging   = adx < rangeAdx
+
+newStretch = stretched and not stretched[1]
+newFade    = fading and not fading[1]
+newRange   = ranging and not ranging[1]
+cautionStart = barstate.isconfirmed and (newStretch or newFade or newRange)
+
+f_reasons(bool s, bool f, bool r) =>
+    string t = ""
+    if s
+        t += "Stretched from the slow EMA"
+    if f
+        t += (t == "" ? "" : "\n") + "Ribbon narrowing (trend fading)"
+    if r
+        t += (t == "" ? "" : "\n") + "Ranging (low ADX)"
+    t
+
+if showWarn and cautionStart
+    label.new(bar_index, high, "", yloc = yloc.abovebar, style = label.style_circle, color = WARN, size = size.tiny, tooltip = f_reasons(newStretch, newFade, newRange))
+
+// ---------- momentum candles ----------
+rsi = ta.rsi(close, rsiLen)
+barCol = rsi > rsiHi and close > open ? UP : rsi < rsiLo and close < open ? DOWN : MIX
+barcolor(colorBars ? barCol : na, title = "Momentum candles")
+
+// ---------- sweeps ----------
+ph = ta.pivothigh(high, sweepLen, sweepLen)
+pl = ta.pivotlow(low, sweepLen, sweepLen)
+var float swingHi = na
+var float swingLo = na
+if not na(ph)
+    swingHi := ph
+if not na(pl)
+    swingLo := pl
+
+sweepHigh = barstate.isconfirmed and not na(swingHi) and high > swingHi and close < swingHi
+sweepLow  = barstate.isconfirmed and not na(swingLo) and low < swingLo and close > swingLo
+
+// A swing is used once: swept, or closed through, and it is retired.
+if barstate.isconfirmed
+    if not na(swingHi) and high > swingHi
+        swingHi := na
+    if not na(swingLo) and low < swingLo
+        swingLo := na
+
+plotshape(showSweeps and sweepHigh, "Swept a high", shape.triangledown, location.abovebar, DOWN, size = size.tiny)
+plotshape(showSweeps and sweepLow, "Swept a low", shape.triangleup, location.belowbar, UP, size = size.tiny)
+
+// ---------- zones ----------
+zh = ta.pivothigh(high, zoneLen, zoneLen)
+zl = ta.pivotlow(low, zoneLen, zoneLen)
+var array<box> resZones = array.new<box>()
+var array<box> supZones = array.new<box>()
+var array<box> oldZones = array.new<box>()
+
+if showZones and not na(zh)
+    d = zoneDepth * atr
+    resZones.push(box.new(bar_index - zoneLen, zh, bar_index, zh - d, border_color = color.new(DOWN, 55), bgcolor = color.new(DOWN, 85), extend = extend.right))
+    if resZones.size() > zoneKeep
+        resZones.shift().delete()
+if showZones and not na(zl)
+    d = zoneDepth * atr
+    supZones.push(box.new(bar_index - zoneLen, zl + d, bar_index, zl, border_color = color.new(UP, 55), bgcolor = color.new(UP, 85), extend = extend.right))
+    if supZones.size() > zoneKeep
+        supZones.shift().delete()
+
+f_retire(box b) =>
+    b.set_right(bar_index)
+    b.set_extend(extend.none)
+    b.set_bgcolor(color.new(MIX, 90))
+    b.set_border_color(color.new(MIX, 70))
+    oldZones.push(b)
+    if oldZones.size() > 20
+        oldZones.shift().delete()
+
+if barstate.isconfirmed and resZones.size() > 0
+    for i = resZones.size() - 1 to 0
+        b = resZones.get(i)
+        if close > b.get_top()
+            f_retire(b)
+            resZones.remove(i)
+if barstate.isconfirmed and supZones.size() > 0
+    for i = supZones.size() - 1 to 0
+        b = supZones.get(i)
+        if close < b.get_bottom()
+            f_retire(b)
+            supZones.remove(i)
+
+// ---------- other timeframes ----------
+// The trend state of the last CLOSED bar on that timeframe (offset [1] with lookahead on),
+// so a value never changes after the fact.
+f_htf() =>
+    f = ta.ema(close, fastLen)
+    s = ta.ema(close, slowLen)
+    st = f > s and close > s and f > f[1] ? 1 : f < s and close < s and f < f[1] ? -1 : 0
+    st[1]
+
+chartSec = timeframe.in_seconds(timeframe.period)
+f_usable(string tf) =>
+    timeframe.in_seconds(tf) > chartSec
+
+h1 = request.security(syminfo.tickerid, tf1, f_htf(), lookahead = barmerge.lookahead_on)
+h2 = request.security(syminfo.tickerid, tf2, f_htf(), lookahead = barmerge.lookahead_on)
+h3 = request.security(syminfo.tickerid, tf3, f_htf(), lookahead = barmerge.lookahead_on)
+h4 = request.security(syminfo.tickerid, tf4, f_htf(), lookahead = barmerge.lookahead_on)
+
+u1 = f_usable(tf1)
+u2 = f_usable(tf2)
+u3 = f_usable(tf3)
+u4 = f_usable(tf4)
+
+nUsed = (u1 ? 1 : 0) + (u2 ? 1 : 0) + (u3 ? 1 : 0) + (u4 ? 1 : 0)
+nUp   = (u1 and h1 == 1 ? 1 : 0) + (u2 and h2 == 1 ? 1 : 0) + (u3 and h3 == 1 ? 1 : 0) + (u4 and h4 == 1 ? 1 : 0)
+nDown = (u1 and h1 == -1 ? 1 : 0) + (u2 and h2 == -1 ? 1 : 0) + (u3 and h3 == -1 ? 1 : 0) + (u4 and h4 == -1 ? 1 : 0)
+
+// "All agree" counts this chart too.
+allUp   = nUsed > 0 and nUp == nUsed and state == 1
+allDown = nUsed > 0 and nDown == nUsed and state == -1
+allUpStart   = barstate.isconfirmed and allUp and not allUp[1]
+allDownStart = barstate.isconfirmed and allDown and not allDown[1]
+
+f_word(int s) =>
+    s == 1 ? "Up" : s == -1 ? "Down" : "Mixed"
+f_col(int s) =>
+    s == 1 ? UP : s == -1 ? DOWN : MIX
+f_tfName(string tf) =>
+    sec = timeframe.in_seconds(tf)
+    sec < 3600 and sec % 60 == 0 ? str.tostring(sec / 60, "#") + "m" : sec >= 3600 and sec < 86400 and sec % 3600 == 0 ? str.tostring(sec / 3600, "#") + "h" : sec >= 86400 and sec < 604800 and sec % 86400 == 0 ? str.tostring(sec / 86400, "#") + "D" : tf
+
+pos = switch tablePos
+    "Bottom right" => position.bottom_right
+    "Top left"     => position.top_left
+    "Bottom left"  => position.bottom_left
+    => position.top_right
+
+var table tbl = table.new(pos, 2, 8, bgcolor = color.new(#0f172a, 8), frame_color = color.new(MIX, 70), frame_width = 1, border_width = 0)
+
+f_row(int r, string name, int s, bool usable) =>
+    tbl.cell(0, r, name, text_color = color.new(#e2e8f0, 0), text_size = size.small, text_halign = text.align_left)
+    tbl.cell(1, r, usable ? f_word(s) : "n/a", text_color = usable ? f_col(s) : color.new(MIX, 30), text_size = size.small, text_halign = text.align_right)
+
+if showTable and barstate.islast
+    tbl.cell(0, 0, "Trend Read", text_color = #e2e8f0, text_size = size.small, text_halign = text.align_left)
+    tbl.cell(1, 0, "", text_size = size.small)
+    f_row(1, "This chart", state, true)
+    f_row(2, f_tfName(tf1), h1, u1)
+    f_row(3, f_tfName(tf2), h2, u2)
+    f_row(4, f_tfName(tf3), h3, u3)
+    f_row(5, f_tfName(tf4), h4, u4)
+    agreeTxt = nUsed == 0 ? "n/a" : state == 1 ? str.tostring(nUp) + " of " + str.tostring(nUsed) + " up" : state == -1 ? str.tostring(nDown) + " of " + str.tostring(nUsed) + " down" : "Chart mixed"
+    tbl.cell(0, 6, "Agree", text_color = #e2e8f0, text_size = size.small, text_halign = text.align_left)
+    tbl.cell(1, 6, agreeTxt, text_color = allUp ? UP : allDown ? DOWN : #e2e8f0, text_size = size.small, text_halign = text.align_right)
+    warnTxt = f_reasons(stretched, fading, ranging)
+    tbl.cell(0, 7, "Caution", text_color = #e2e8f0, text_size = size.small, text_halign = text.align_left)
+    tbl.cell(1, 7, warnTxt == "" ? "None" : warnTxt, text_color = warnTxt == "" ? color.new(MIX, 0) : WARN, text_size = size.small, text_halign = text.align_right)
+
+// ---------- Data Window values ----------
+plot(state, "Trend state (1 up, -1 down, 0 mixed)", display = display.data_window)
+plot(adx, "ADX", display = display.data_window)
+plot(math.abs(close - emaS) / atr, "Distance from slow EMA (ATRs)", display = display.data_window)
+
+// ---------- notifications ----------
+alertcondition(turnUp, "Trend turned up", "Trend Read: trend turned up on {{ticker}} ({{interval}})")
+alertcondition(turnDown, "Trend turned down", "Trend Read: trend turned down on {{ticker}} ({{interval}})")
+alertcondition(cautionStart, "Caution started", "Trend Read: caution on {{ticker}} ({{interval}})")
+alertcondition(sweepHigh, "Swept a high", "Trend Read: swept a swing high on {{ticker}} ({{interval}})")
+alertcondition(sweepLow, "Swept a low", "Trend Read: swept a swing low on {{ticker}} ({{interval}})")
+alertcondition(allUpStart, "All timeframes up", "Trend Read: all timeframes up on {{ticker}} ({{interval}})")
+alertcondition(allDownStart, "All timeframes down", "Trend Read: all timeframes down on {{ticker}} ({{interval}})")
